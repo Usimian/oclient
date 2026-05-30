@@ -176,15 +176,22 @@ class OllamaGUI:
         """Load available models from Ollama"""
         try:
             resp = requests.get(f"{OLLAMA_HOST}/api/tags", timeout=5)
+            resp.raise_for_status()
             data = resp.json()
             self.available_models = [model["name"] for model in data.get("models", [])]
             self.model_combo["values"] = self.available_models
-            
+
             if self.available_models and self.model_var.get() not in self.available_models:
                 self.model_var.set(self.available_models[0])
-                
+
+        except requests.exceptions.RequestException as e:
+            self.output_text.insert(tk.END, f"Error connecting to Ollama server: {e}\n")
+            self.model_combo["values"] = ["gpt-oss:20b", "qwen3-coder"]
+        except json.JSONDecodeError as e:
+            self.output_text.insert(tk.END, f"Error parsing server response: {e}\n")
+            self.model_combo["values"] = ["gpt-oss:20b", "qwen3-coder"]
         except Exception as e:
-            self.output_text.insert(tk.END, f"Error loading models: {e}\n")
+            self.output_text.insert(tk.END, f"Unexpected error loading models: {e}\n")
             self.model_combo["values"] = ["gpt-oss:20b", "qwen3-coder"]
     
     def _is_at_bottom(self):
@@ -352,43 +359,68 @@ class OllamaGUI:
     def _generate_stream(self, url, payload):
         """Handle streaming generation"""
         last_data = None
-        
-        with requests.post(url, json=payload, stream=True, timeout=300) as resp:
-            resp.raise_for_status()
-            for line in resp.iter_lines():
-                if not self.is_generating:
-                    break
-                    
-                if not line:
-                    continue
-                
-                data = json.loads(line.decode("utf-8"))
-                chunk = data.get("response", "")
-                
-                if chunk:
-                    self.root.after(0, self._append_output, chunk)
-                
-                if data.get("done", False):
-                    last_data = data
-        
-        self.root.after(0, self._append_output, "\n")
-        
-        # Always show stats
-        if last_data:
-            self.root.after(0, self.update_stats, last_data)
+
+        try:
+            with requests.post(url, json=payload, stream=True, timeout=300) as resp:
+                resp.raise_for_status()
+                for line in resp.iter_lines():
+                    if not self.is_generating:
+                        break
+
+                    if not line:
+                        continue
+
+                    try:
+                        data = json.loads(line.decode("utf-8"))
+                    except json.JSONDecodeError as e:
+                        error_msg = f"\n[ERROR] Failed to parse response: {e}\n"
+                        self.root.after(0, self._append_output, error_msg)
+                        continue
+
+                    chunk = data.get("response", "")
+
+                    if chunk:
+                        self.root.after(0, self._append_output, chunk)
+
+                    if data.get("done", False):
+                        last_data = data
+
+            self.root.after(0, self._append_output, "\n")
+
+            # Always show stats
+            if last_data:
+                self.root.after(0, self.update_stats, last_data)
+
+        except requests.exceptions.RequestException as e:
+            error_msg = f"\n[ERROR] Request failed: {e}\n"
+            self.root.after(0, self._append_output, error_msg)
+            self.root.after(0, self.update_status, "Error", "red")
+            raise
     
     def _generate_non_stream(self, url, payload):
         """Handle non-streaming generation"""
-        resp = requests.post(url, json=payload, timeout=300)
-        resp.raise_for_status()
-        data = resp.json()
-        
-        response_text = data.get("response", "")
-        self.root.after(0, self._append_output, response_text)
-        self.root.after(0, self._append_output, "\n")
-        
-        # Always show stats
-        self.root.after(0, self.update_stats, data)
+        try:
+            resp = requests.post(url, json=payload, timeout=300)
+            resp.raise_for_status()
+            data = resp.json()
+
+            response_text = data.get("response", "")
+            self.root.after(0, self._append_output, response_text)
+            self.root.after(0, self._append_output, "\n")
+
+            # Always show stats
+            self.root.after(0, self.update_stats, data)
+
+        except requests.exceptions.RequestException as e:
+            error_msg = f"\n[ERROR] Request failed: {e}\n"
+            self.root.after(0, self._append_output, error_msg)
+            self.root.after(0, self.update_status, "Error", "red")
+            raise
+        except json.JSONDecodeError as e:
+            error_msg = f"\n[ERROR] Failed to parse response: {e}\n"
+            self.root.after(0, self._append_output, error_msg)
+            self.root.after(0, self.update_status, "Error", "red")
+            raise
     
     def _append_output(self, text):
         """Append text to output (called from main thread)"""
